@@ -83,33 +83,32 @@ function hexRgb(hex) {
 }
 
 // ── Note data ─────────────────────────────────────────────────────────────────
-// `h` = harmonic number → how many petals the rose curve gets
 const NOTES = [
-  { id:'C4',  freq:261.63, kbd:'A', key:'a', black:false, color:'#ff2255', h:2  },
-  { id:'C#4', freq:277.18, kbd:'W', key:'w', black:true,  color:'#ff6622', h:3  },
-  { id:'D4',  freq:293.66, kbd:'S', key:'s', black:false, color:'#ff9900', h:4  },
-  { id:'D#4', freq:311.13, kbd:'E', key:'e', black:true,  color:'#ffcc00', h:5  },
-  { id:'E4',  freq:329.63, kbd:'D', key:'d', black:false, color:'#aaff00', h:6  },
-  { id:'F4',  freq:349.23, kbd:'F', key:'f', black:false, color:'#22ff66', h:7  },
-  { id:'F#4', freq:369.99, kbd:'T', key:'t', black:true,  color:'#00ffbb', h:8  },
-  { id:'G4',  freq:392.00, kbd:'G', key:'g', black:false, color:'#00eeff', h:9  },
-  { id:'G#4', freq:415.30, kbd:'Y', key:'y', black:true,  color:'#0088ff', h:10 },
-  { id:'A4',  freq:440.00, kbd:'H', key:'h', black:false, color:'#2244ff', h:11 },
-  { id:'A#4', freq:466.16, kbd:'U', key:'u', black:true,  color:'#8822ff', h:12 },
-  { id:'B4',  freq:493.88, kbd:'J', key:'j', black:false, color:'#cc33ff', h:13 },
-  { id:'C5',  freq:523.25, kbd:'K', key:'k', black:false, color:'#ff33bb', h:14 },
+  { id:'C4',  freq:261.63, kbd:'A', key:'a', black:false, color:'#ff2255' },
+  { id:'C#4', freq:277.18, kbd:'W', key:'w', black:true,  color:'#ff6622' },
+  { id:'D4',  freq:293.66, kbd:'S', key:'s', black:false, color:'#ff9900' },
+  { id:'D#4', freq:311.13, kbd:'E', key:'e', black:true,  color:'#ffcc00' },
+  { id:'E4',  freq:329.63, kbd:'D', key:'d', black:false, color:'#aaff00' },
+  { id:'F4',  freq:349.23, kbd:'F', key:'f', black:false, color:'#22ff66' },
+  { id:'F#4', freq:369.99, kbd:'T', key:'t', black:true,  color:'#00ffbb' },
+  { id:'G4',  freq:392.00, kbd:'G', key:'g', black:false, color:'#00eeff' },
+  { id:'G#4', freq:415.30, kbd:'Y', key:'y', black:true,  color:'#0088ff' },
+  { id:'A4',  freq:440.00, kbd:'H', key:'h', black:false, color:'#2244ff' },
+  { id:'A#4', freq:466.16, kbd:'U', key:'u', black:true,  color:'#8822ff' },
+  { id:'B4',  freq:493.88, kbd:'J', key:'j', black:false, color:'#cc33ff' },
+  { id:'C5',  freq:523.25, kbd:'K', key:'k', black:false, color:'#ff33bb' },
 ];
 
 NOTES.forEach(n => {
-  n.rgb   = hexRgb(n.color);
-  n.amp   = 0;       // visual amplitude 0–1
-  n.held  = false;
-  n.phase = 0;       // current rotation angle (radians)
-  // Each note spins at a rate proportional to its pitch (higher = faster)
-  n.spd   = (n.freq / 261.63) * 0.55; // rad/s
+  n.rgb  = hexRgb(n.color);
+  n.amp  = 0;
+  n.held = false;
 });
 
 const KEY_MAP = Object.fromEntries(NOTES.map(n => [n.key, n]));
+
+// ── Note sequence queue (last 3 pressed notes) ────────────────────────────────
+let noteQueue = [];
 
 // ── Build piano ───────────────────────────────────────────────────────────────
 const pianoEl = document.getElementById('piano');
@@ -147,6 +146,11 @@ function pressNote(n) {
   n.held = true;
   n.el.classList.add('active');
 
+  // Add to the 3-note sequence queue
+  noteQueue.push(n);
+  if (noteQueue.length > 3) noteQueue.shift();
+  computeTarget();
+
   if (!activeAudio[n.key]) {
     const ac  = getAC();
     const now = ac.currentTime;
@@ -154,7 +158,6 @@ function pressNote(n) {
     dst.connect(ac.destination);
     dst.gain.setValueAtTime(1, now);
 
-    // Piano-like timbre: harmonics with individual decay
     const oscs = [
       [1.00, 0.55, 3.0],
       [2.00, 0.22, 1.4],
@@ -203,25 +206,217 @@ document.addEventListener('keyup', e => {
   if (n) releaseNote(n);
 });
 
-// ── Canvas visualisation ──────────────────────────────────────────────────────
+// ── Canvas ────────────────────────────────────────────────────────────────────
 const cv  = document.getElementById('cv');
 const ctx = cv.getContext('2d');
 
 function resize() { cv.width = window.innerWidth; cv.height = window.innerHeight; }
 resize();
-window.addEventListener('resize', resize);
+window.addEventListener('resize', () => { resize(); computeTarget(); });
 
-// Ring path helper — draws the rose-curve ring into the current path
-function ringPath(ox, oy, baseR, amp, h, phase, steps) {
-  for (let i = 0; i <= steps; i++) {
-    const θ = (i / steps) * Math.PI * 2;
-    const r = baseR + amp * Math.sin(h * θ + phase);
-    const x = ox + r * Math.cos(θ);
-    const y = oy + r * Math.sin(θ);
-    i === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y);
+// ── Cube state (lerped each frame toward targets) ─────────────────────────────
+let cubeW = 80, cubeH = 80, cubeD = 80;
+// Per-axis face-pair colors: [x-axis (N1), y-axis (N2), z-axis (N3)]
+let cubeRGB = [[55,60,78],[55,60,78],[55,60,78]];
+
+let tgtW = 80, tgtH = 80, tgtD = 80;
+let tgtRGB = [[55,60,78],[55,60,78],[55,60,78]];
+
+const ROT_SPEED = 0.30;  // rad/s  (gentle continuous spin)
+const ROT_X     = 0.44;  // fixed downward tilt ≈ 25°
+const FOV       = 900;   // perspective strength
+
+let rotY = 0;
+
+// Recompute target dimensions & colors from the current noteQueue
+function computeTarget() {
+  const q = noteQueue;
+  const B = Math.min(cv.width, cv.height) * 0.30; // max dimension in pixels
+  const IDLE = [55, 60, 78];
+
+  if (q.length === 0) {
+    tgtW = tgtH = tgtD = B * 0.22;
+    tgtRGB = [IDLE.slice(), IDLE.slice(), IDLE.slice()];
+    return;
+  }
+
+  if (q.length === 1) {
+    tgtW = tgtH = tgtD = B * 0.42;
+    tgtRGB = [q[0].rgb.slice(), q[0].rgb.slice(), q[0].rgb.slice()];
+    return;
+  }
+
+  const ni = n => NOTES.indexOf(n);
+  const i0 = ni(q[0]);
+  const i1 = ni(q[1]);
+  const i2 = q.length > 2 ? ni(q[2]) : null;
+
+  // Semitone intervals between consecutive notes and across the span
+  const a = Math.max(1, Math.abs(i1 - i0));                         // N1 → N2
+  const b = q.length > 2 ? Math.max(1, Math.abs(i2 - i1)) : a;     // N2 → N3
+  const c = q.length > 2 ? Math.max(1, Math.abs(i2 - i0)) : a;     // N1 → N3
+
+  // Scale so the longest dimension = B
+  const maxD = Math.max(a, b, c);
+  const step = B / maxD;
+  tgtW = step * a;   // x-axis ↔ interval N1→N2, faces colored by N1
+  tgtH = step * b;   // y-axis ↔ interval N2→N3, faces colored by N2
+  tgtD = step * c;   // z-axis ↔ interval N1→N3, faces colored by N3
+
+  tgtRGB = [
+    q[0].rgb.slice(),
+    q[1].rgb.slice(),
+    (q[2] ?? q[1]).rgb.slice(),
+  ];
+}
+
+// ── 3-D projection helpers ────────────────────────────────────────────────────
+
+// Project a world-space point to screen-space (returns {x, y, depth})
+function proj3(px, py, pz) {
+  const cY = Math.cos(rotY), sY = Math.sin(rotY);
+  const rx  =  px * cY + pz * sY;
+  const rz0 = -px * sY + pz * cY;
+
+  const cX = Math.cos(ROT_X), sX = Math.sin(ROT_X);
+  const ry2 = py * cX - rz0 * sX;
+  const rz2 = py * sX + rz0 * cX;
+
+  const sc = FOV / (FOV + rz2);
+  return { x: rx * sc, y: ry2 * sc, depth: rz2 };
+}
+
+// Rotate a normal vector (same Y+X rotation, no projection)
+function rotNorm(nx, ny, nz) {
+  const cY = Math.cos(rotY), sY = Math.sin(rotY);
+  const rx  =  nx * cY + nz * sY;
+  const rz0 = -nx * sY + nz * cY;
+  const cX = Math.cos(ROT_X), sX = Math.sin(ROT_X);
+  const ry2 = ny * cX - rz0 * sX;
+  const rz2 = ny * sX + rz0 * cX;
+  return { x: rx, y: ry2, z: rz2 };
+}
+
+// Normalised directional light (top-front-right)
+const LIGHT = (() => {
+  const v = { x: 0.40, y: 0.82, z: -0.42 };
+  const m = Math.hypot(v.x, v.y, v.z);
+  return { x: v.x/m, y: v.y/m, z: v.z/m };
+})();
+
+// 6 faces: vertex indices, color-dimension (0=N1,1=N2,2=N3), unrotated normal
+const CUBE_FACES = [
+  { vi:[0,1,2,3], d:2, nx: 0, ny: 0, nz:-1 }, // front  (−z)
+  { vi:[5,4,7,6], d:2, nx: 0, ny: 0, nz: 1 }, // back   (+z)
+  { vi:[4,0,3,7], d:0, nx:-1, ny: 0, nz: 0 }, // left   (−x)
+  { vi:[1,5,6,2], d:0, nx: 1, ny: 0, nz: 0 }, // right  (+x)
+  { vi:[3,2,6,7], d:1, nx: 0, ny: 1, nz: 0 }, // top    (+y)
+  { vi:[0,1,5,4], d:1, nx: 0, ny:-1, nz: 0 }, // bottom (−y)
+];
+
+// ── Draw the cuboid ───────────────────────────────────────────────────────────
+function drawCube(cx, cy, glowAmt) {
+  const hw = cubeW * 0.5, hh = cubeH * 0.5, hd = cubeD * 0.5;
+
+  // 8 vertices centred at origin
+  const v3 = [
+    [-hw,-hh,-hd],[ hw,-hh,-hd],[ hw, hh,-hd],[-hw, hh,-hd],
+    [-hw,-hh, hd],[ hw,-hh, hd],[ hw, hh, hd],[-hw, hh, hd],
+  ];
+  const verts = v3.map(([x,y,z]) => {
+    const p = proj3(x, y, z);
+    return { sx: cx + p.x, sy: cy + p.y, depth: p.depth };
+  });
+
+  // Prepare face data
+  const fdata = CUBE_FACES.map(f => {
+    const wn  = rotNorm(f.nx, f.ny, f.nz);
+    const vis = wn.z < 0;   // normal points toward camera → visible
+    const br  = Math.max(0.12, wn.x*LIGHT.x + wn.y*LIGHT.y + wn.z*LIGHT.z);
+    const avg = f.vi.reduce((s,i) => s + verts[i].depth, 0) / 4;
+    return { ...f, vis, br, avg };
+  });
+
+  // Painter's algorithm: furthest face drawn first
+  fdata.sort((a, b) => b.avg - a.avg);
+
+  const baseAlpha = noteQueue.length > 0 ? 0.82 : 0.22;
+
+  fdata.forEach(f => {
+    if (!f.vis) return;
+
+    const [r, g, b] = cubeRGB[f.d];
+    const br = f.br;
+    const fr = Math.min(255, (r * br) | 0);
+    const fg = Math.min(255, (g * br) | 0);
+    const fb = Math.min(255, (b * br) | 0);
+
+    ctx.beginPath();
+    const [v0, ...vr] = f.vi.map(i => verts[i]);
+    ctx.moveTo(v0.sx, v0.sy);
+    vr.forEach(v => ctx.lineTo(v.sx, v.sy));
+    ctx.closePath();
+
+    ctx.fillStyle = `rgba(${fr},${fg},${fb},${baseAlpha})`;
+    ctx.fill();
+
+    // Glowing edge — brightened when notes are held
+    const er = Math.min(255, fr + 55);
+    const eg = Math.min(255, fg + 55);
+    const eb = Math.min(255, fb + 55);
+    if (glowAmt > 0) {
+      ctx.shadowBlur  = 4 + glowAmt * 20;
+      ctx.shadowColor = `rgb(${r|0},${g|0},${b|0})`;
+    }
+    ctx.strokeStyle = `rgba(${er},${eg},${eb},0.72)`;
+    ctx.lineWidth   = 1.4;
+    ctx.stroke();
+    ctx.shadowBlur = 0;
+  });
+}
+
+// ── Draw the note-sequence indicators ────────────────────────────────────────
+function drawIndicators(cx, H) {
+  const q = noteQueue;
+  if (q.length === 0) return;
+
+  const gap    = 56;
+  const startX = cx - (q.length - 1) * gap * 0.5;
+  const y      = H * 0.74;
+
+  q.forEach((note, i) => {
+    const x = startX + i * gap;
+    const [r, g, b] = note.rgb;
+
+    // Dot
+    ctx.beginPath();
+    ctx.arc(x, y, 7, 0, Math.PI * 2);
+    ctx.fillStyle   = `rgba(${r},${g},${b},0.92)`;
+    ctx.shadowBlur  = 12;
+    ctx.shadowColor = note.color;
+    ctx.fill();
+    ctx.shadowBlur = 0;
+
+    // Note name (strip octave number)
+    ctx.fillStyle  = 'rgba(255,255,255,0.52)';
+    ctx.font       = '9px monospace';
+    ctx.textAlign  = 'center';
+    ctx.fillText(note.id.replace(/\d/, ''), x, y + 20);
+  });
+
+  // Interval labels between dots (semitone count)
+  if (q.length >= 2) {
+    ctx.fillStyle = 'rgba(255,255,255,0.28)';
+    ctx.font      = '8px monospace';
+    for (let i = 0; i < q.length - 1; i++) {
+      const interval = Math.abs(NOTES.indexOf(q[i+1]) - NOTES.indexOf(q[i]));
+      const x = startX + (i + 0.5) * gap;
+      ctx.fillText(interval + 'st', x, y - 14);
+    }
   }
 }
 
+// ── Main animation loop ───────────────────────────────────────────────────────
 let lastT = 0;
 
 function tick(t) {
@@ -229,95 +424,34 @@ function tick(t) {
   const dt = Math.min((t - lastT) / 1000, 0.05);
   lastT = t;
 
-  // Slow fade to black — creates the ghostly trail
-  ctx.fillStyle = 'rgba(0,0,0,0.045)';
+  ctx.fillStyle = '#000';
   ctx.fillRect(0, 0, cv.width, cv.height);
 
-  const W  = cv.width, H = cv.height;
-  const ox = W * 0.5;
-  const oy = H * 0.44;                               // slightly above centre
-  const R  = Math.min(W, H) * 0.22;                  // base ring radius
+  const W = cv.width, H = cv.height;
+  const cx = W * 0.5;
+  const cy = H * 0.40;
 
-  // Update each note's phase & amplitude envelope
+  rotY = (rotY + ROT_SPEED * dt) % (Math.PI * 2);
+
+  // Update held-note amplitude envelopes (drives glow)
   NOTES.forEach(n => {
-    n.phase += n.spd * dt;
-    // Smooth attack / decay
-    if (n.held) {
-      n.amp += (1 - n.amp) * dt * 14;
-    } else {
-      n.amp -= n.amp * dt * 3;
-      if (n.amp < 0.001) n.amp = 0;
-    }
+    if (n.held) n.amp += (1 - n.amp) * dt * 14;
+    else        n.amp  = Math.max(0, n.amp - n.amp * dt * 3);
   });
+  const totalAmp = NOTES.reduce((s, n) => s + n.amp, 0);
+  const glowAmt  = Math.min(1, totalAmp * 0.45);
 
-  const active = NOTES.filter(n => n.amp > 0.001);
+  // Smooth lerp toward targets
+  const sp = dt * 4.5;
+  cubeW += (tgtW - cubeW) * sp;
+  cubeH += (tgtH - cubeH) * sp;
+  cubeD += (tgtD - cubeD) * sp;
+  for (let d = 0; d < 3; d++)
+    for (let c = 0; c < 3; c++)
+      cubeRGB[d][c] += (tgtRGB[d][c] - cubeRGB[d][c]) * sp;
 
-  // ── Very faint resting circle ──────────────────────────────────────────────
-  ctx.beginPath();
-  ctx.arc(ox, oy, R, 0, Math.PI * 2);
-  ctx.strokeStyle = 'rgba(255,255,255,0.05)';
-  ctx.lineWidth = 0.5;
-  ctx.stroke();
-
-  if (active.length === 0) return;
-
-  // ── Individual harmonic rings ──────────────────────────────────────────────
-  // Amplitude scales down slightly for higher harmonics to avoid jaggedness
-  active.forEach(n => {
-    const [r, g, b] = n.rgb;
-    const amp   = n.amp * R * 0.36 / Math.sqrt(n.h * 0.42);
-    const alpha = 0.45 + n.amp * 0.45;
-
-    ctx.beginPath();
-    ringPath(ox, oy, R, amp, n.h, n.phase, 512);
-    ctx.closePath();
-
-    ctx.shadowBlur  = 10 + n.amp * 14;
-    ctx.shadowColor = n.color;
-    ctx.strokeStyle = `rgba(${r},${g},${b},${alpha.toFixed(3)})`;
-    ctx.lineWidth   = 0.7 + n.amp * 1.1;
-    ctx.stroke();
-    ctx.shadowBlur  = 0;
-  });
-
-  // ── Composite ring: sum of all harmonics, drawn white at low opacity ───────
-  // This shows how the notes interfere with each other
-  if (active.length > 1) {
-    ctx.beginPath();
-    const STEPS = 512;
-    for (let i = 0; i <= STEPS; i++) {
-      const θ = (i / STEPS) * Math.PI * 2;
-      let dev = 0;
-      active.forEach(n => {
-        dev += n.amp * R * 0.28 / Math.sqrt(n.h * 0.42) * Math.sin(n.h * θ + n.phase);
-      });
-      const r = R + dev / active.length;
-      const x = ox + r * Math.cos(θ);
-      const y = oy + r * Math.sin(θ);
-      i === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y);
-    }
-    ctx.closePath();
-    ctx.strokeStyle = 'rgba(255,255,255,0.18)';
-    ctx.lineWidth   = 0.5;
-    ctx.stroke();
-  }
-
-  // ── Centre dot (colour = weighted mix of active notes) ────────────────────
-  let cr = 0, cg = 0, cb = 0, total = 0;
-  active.forEach(n => {
-    cr += n.rgb[0] * n.amp; cg += n.rgb[1] * n.amp; cb += n.rgb[2] * n.amp;
-    total += n.amp;
-  });
-  cr = Math.round(cr / total); cg = Math.round(cg / total); cb = Math.round(cb / total);
-
-  const dotR = 2 + total * 1.5;
-  ctx.beginPath();
-  ctx.arc(ox, oy, dotR, 0, Math.PI * 2);
-  ctx.shadowBlur  = 20;
-  ctx.shadowColor = `rgb(${cr},${cg},${cb})`;
-  ctx.fillStyle   = `rgba(${cr},${cg},${cb},0.95)`;
-  ctx.fill();
-  ctx.shadowBlur  = 0;
+  drawCube(cx, cy, glowAmt);
+  drawIndicators(cx, H);
 }
 
 requestAnimationFrame(tick);
